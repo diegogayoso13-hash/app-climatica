@@ -1,7 +1,7 @@
 // Guarda los archivos de la app (pantallas y codigo) para que abra al instante, con o sin señal.
 // Los datos NO pasan por aca (vienen de Supabase, otro sitio): se piden frescos siempre y, si son viejos, la app los muestra en gris con su hora.
 // Version nueva: al publicar, subir VERSION (y VERSION_APP en app.js, con el mismo numero).
-const VERSION = 27;
+const VERSION = 28;
 const CACHE = `tu-faro-v${VERSION}`;
 const ARCHIVOS = ["./", "index.html", "estilos.css", "app.js", "manifest.webmanifest", "icono-192.png", "icono-512.png", "icono.svg", "mapa.js", "senales.json", "vendor/leaflet/leaflet.js", "vendor/leaflet/leaflet.css"];
 
@@ -44,4 +44,33 @@ self.addEventListener("notificationclick", (e) => {
     if (c) { if (ir) c.postMessage({ ir }); return c.focus(); }
     return self.clients.openWindow(url);
   }));
+});
+
+// v28: si el navegador CAMBIA la suscripcion de avisos (evento "pushsubscriptionchange"), se vuelve a anotar solo,
+// aunque la app este cerrada, con las mismas opciones. La app le deja aca (IndexedDB) la direccion y la llave del celular.
+function kv(modo, hacer) {
+  return new Promise((ok, mal) => {
+    const r = indexedDB.open("tu-faro", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("kv");
+    r.onerror = () => mal(r.error);
+    r.onsuccess = () => { const db = r.result, t = db.transaction("kv", modo), q = hacer(t.objectStore("kv")); t.oncomplete = () => { db.close(); ok(q.result); }; t.onerror = () => { db.close(); mal(t.error); }; };
+  });
+}
+const b64aBytes = (s) => { const t = s.replace(/-/g, "+").replace(/_/g, "/"); return Uint8Array.from(atob(t + "===".slice((t.length + 3) % 4)), (c) => c.charCodeAt(0)); };
+// que la app y el sw no se anoten a la vez; si el servicio de avisos se cuelga, a los 45 s se suelta
+const conTope = (pr, ms) => Promise.race([pr, new Promise((_, mal) => setTimeout(() => mal(new Error("sin respuesta")), ms))]);
+const conCerrojo = (f) => self.navigator?.locks?.request ? self.navigator.locks.request("tu-faro-avisos", () => conTope(f(), 45000)) : conTope(f(), 45000);
+self.addEventListener("pushsubscriptionchange", (e) => {
+  e.waitUntil(conCerrojo(async () => {
+    const a = await kv("readonly", (s) => s.get("avisos")); // { endpoint, llave, url, vapid }
+    if (!a?.endpoint || !a.llave || !a.url || !a.vapid) return; // este celular no tiene avisos activados
+    let sub = e.newSubscription ?? await self.registration.pushManager.getSubscription();
+    if (sub?.endpoint === a.endpoint) return; // sigue la misma: nada que hacer
+    if (!sub) sub = await self.registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64aBytes(a.vapid) });
+    const j = sub.toJSON();
+    const r = await fetch(a.url, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ accion: "cambio", endpoint: a.endpoint, llave: a.llave, nuevo: { endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth }, motivo: "cambio_navegador", contexto: "sw" }) });
+    const x = await r.json().catch(() => ({}));
+    if (r.ok && x.llave) await kv("readwrite", (s) => s.put({ ...a, endpoint: j.endpoint, llave: x.llave, reanotada: { cuando: new Date().toISOString(), motivo: "cambio_navegador" } }, "avisos"));
+  }).catch(() => { /* sin conexion: la app lo arregla la proxima vez que se abra */ }));
 });

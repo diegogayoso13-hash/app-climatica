@@ -6,7 +6,7 @@
 // La clave secreta para firmar los avisos se crea sola la primera vez y queda en el Vault de Supabase (nunca en el codigo).
 import postgres from "npm:postgres@3.4.5";
 import { enviarPush, b64u } from "./webpush.ts";
-import { validarPedido, TIPOS, type Prefs, type Tipo } from "./validar.ts";
+import { validarPedido, TIPOS, AUTOMATICOS, type Prefs, type Tipo } from "./validar.ts";
 import { evaluar, type Datos, type Estado } from "./evaluar.ts";
 
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false, max: 1 });
@@ -44,13 +44,26 @@ async function registrar(ok: boolean, detalle: unknown, error?: string) {
 
 // ---------- registro de 30 dias (avisos_registro) ----------
 // "aceptado" = el servicio de avisos (Google/Apple/Mozilla) lo recibio. NO sabemos si el celular lo mostro.
-type Registro = { celular?: string | null; evento: "alta" | "actualizar" | "baja_usuario" | "baja_servicio" | "aviso"; tipo?: string | null; resultado?: "aceptado" | "rechazado" | null; detalle?: string | null; prueba: boolean };
+type Registro = { celular?: string | null; evento: "alta" | "actualizar" | "baja_usuario" | "baja_servicio" | "aviso" | "reanotado" | "permiso"; tipo?: string | null; resultado?: "aceptado" | "rechazado" | null; detalle?: string | null; prueba: boolean };
 async function anotar(r: Registro) {
   try {
     await sql`insert into public.avisos_registro (celular, evento, tipo, resultado, detalle, prueba)
       values (${r.celular ? r.celular.slice(0, 8) : null}, ${r.evento}, ${r.tipo ?? null}, ${r.resultado ?? null}, ${r.detalle ? r.detalle.slice(0, 200) : null}, ${r.prueba})`;
   } catch { /* el registro nunca frena un aviso */ }
 }
+// v28: por que y desde donde se anoto (para saber la causa cuando los avisos se caen). Sin datos personales.
+const MOTIVO_TXT: Record<string, string> = { primera_vez: "activó los avisos", activada_de_nuevo: "los activó de nuevo (tocó el botón)",
+  sin_suscripcion: "se anotó sola: el celular ya no tenía la suscripción", servicio_410: "se anotó sola: el servicio de avisos dijo que la suscripción ya no existía (410)",
+  cambio_navegador: "se anotó sola: el navegador cambió la suscripción", servidor_no_la_tenia: "se anotó sola: el servidor no tenía este celular" };
+const CONTEXTO_TXT: Record<string, string> = { app: "app instalada", navegador: "navegador", sw: "con la app cerrada" };
+function navegador(ua: string) {
+  const m = ua.match(/(SamsungBrowser|EdgA|Edg|OPR|Firefox|CriOS|FxiOS|Chrome|Version)\/(\d+)/);
+  const n = m ? ({ SamsungBrowser: "Samsung Internet", EdgA: "Edge", Edg: "Edge", OPR: "Opera", CriOS: "Chrome", FxiOS: "Firefox", Version: "Safari" } as Record<string, string>)[m[1]] ?? m[1] : "otro navegador";
+  const so = /Android/.test(ua) ? "Android" : /iPhone|iPad/.test(ua) ? "iPhone" : /Windows/.test(ua) ? "Windows" : /Mac OS/.test(ua) ? "Mac" : "";
+  return `${n}${m ? ` ${m[2]}` : ""}${/; wv\)/.test(ua) ? " (dentro de otra app)" : ""}${so ? ` ${so}` : ""}`;
+}
+const como = (req: Request, motivo?: string, contexto?: string) =>
+  [motivo ? MOTIVO_TXT[motivo] : null, contexto ? CONTEXTO_TXT[contexto] : null, navegador(req.headers.get("user-agent") ?? "")].filter(Boolean).join(" · ");
 const motivoRechazo = (res: { estado: number; detalle?: string }) => `HTTP ${res.estado}${res.detalle ? `: ${res.detalle.replace(/\s+/g, " ").slice(0, 120)}` : ""}`;
 
 // ---------- datos reales para evaluar ----------
@@ -86,7 +99,7 @@ async function robot(prueba: boolean, datosPrueba: Datos | null) {
   const ahora = datosPrueba?.ahora ?? Date.now();
   const d = datosPrueba ?? await datosReales(ahora);
   // Los dados de baja por el servicio de avisos quedan 30 dias marcados, pero ya no reciben nada.
-  const cel = await sql`select id, endpoint, p256dh, auth, prefs from public.avisos_celulares where prueba = ${prueba} and baja_en is null`;
+  const cel = await sql`select id, endpoint, p256dh, auth, prefs, ultima_pausa from public.avisos_celulares where prueba = ${prueba} and baja_en is null`;
   const ids = cel.map((c) => c.id);
   const est = ids.length ? await sql`select celular_id, tipo, activo, ultimo, en_pausa from public.avisos_estado where celular_id in ${sql(ids)}` : [];
   const env = ids.length ? await sql`select celular_id, tipo, clave from public.avisos_enviados where celular_id in ${sql(ids)}` : [];
@@ -97,7 +110,7 @@ async function robot(prueba: boolean, datosPrueba: Datos | null) {
     const estado: Partial<Record<Tipo, Estado | null>> = {};
     for (const e of est.filter((e) => e.celular_id === c.id)) estado[e.tipo as Tipo] = { activo: e.activo, ultimo: e.ultimo ? new Date(e.ultimo).getTime() : null, pausa: e.en_pausa };
     const ya = new Set(env.filter((e) => e.celular_id === c.id).map((e) => `${e.tipo}|${e.clave}`));
-    const r = evaluar(d, c.prefs as Prefs, estado, ya);
+    const r = evaluar(d, c.prefs as Prefs, estado, ya, c.ultima_pausa ? new Date(c.ultima_pausa).getTime() : null);
     let dadoDeBaja: string | null = null;
     for (const m of r.mensajes) {
       try {
@@ -122,6 +135,7 @@ async function robot(prueba: boolean, datosPrueba: Datos | null) {
           on conflict (celular_id, tipo) do update set activo = excluded.activo, ultimo = excluded.ultimo, en_pausa = excluded.en_pausa`;
       }
       if (r.mensajes.length) await tx`update public.avisos_celulares set ultimo_envio = now(), fallas = 0 where id = ${c.id}`;
+      if (r.pausaEnviada) await tx`update public.avisos_celulares set ultima_pausa = ${new Date(ahora)} where id = ${c.id}`; // v28: maximo 1 aviso de pausa cada 3 h
     });
   }
   return { modo: prueba ? "prueba" : "real", celulares: cel.length, enviados, bajas, fallas, detalle: prueba ? detalle : undefined };
@@ -149,11 +163,34 @@ async function ventanilla(req: Request) {
       on conflict (endpoint) do update set p256dh = excluded.p256dh, auth = excluded.auth, llave_hash = excluded.llave_hash, prefs = excluded.prefs,
         prueba = excluded.prueba, actualizado_en = now(), fallas = 0, baja_en = null, baja_motivo = null returning id`;
     await sql`delete from public.avisos_estado where celular_id = ${c.id}`; // arranca de cero (lo vigente no se avisa)
-    await anotar({ celular: c.id, evento: "alta", prueba: p.prueba === true });
+    await anotar({ celular: c.id, evento: AUTOMATICOS.includes(p.motivo) ? "reanotado" : "alta", detalle: como(req, p.motivo, p.contexto), prueba: p.prueba === true });
     return json({ ok: true, llave });
   }
   const [c] = await sql`select id, endpoint, p256dh, auth, llave_hash, prueba, baja_en, baja_motivo from public.avisos_celulares where endpoint = ${p.endpoint}`;
   if (!c || c.llave_hash !== await sha(p.llave)) return json({ error: "celular no anotado o llave incorrecta" }, 403);
+  // v28: pasar a una suscripcion nueva SIN perder nada (opciones, lo ya avisado, la pausa). Vale aunque la vieja este dada de baja.
+  if (p.accion === "cambio") {
+    const llave = b64u.enc(crypto.getRandomValues(new Uint8Array(32))), n = p.nuevo;
+    const [o] = await sql`select prefs, ultima_pausa from public.avisos_celulares where id = ${c.id}`;
+    const nuevoId = await sql.begin(async (tx) => {
+      const [x] = await tx`insert into public.avisos_celulares (endpoint, p256dh, auth, llave_hash, prefs, prueba, ultima_pausa)
+        values (${n.endpoint}, ${n.p256dh}, ${n.auth}, ${await sha(llave)}, ${sql.json(o.prefs)}, ${c.prueba}, ${o.ultima_pausa})
+        on conflict (endpoint) do update set p256dh = excluded.p256dh, auth = excluded.auth, llave_hash = excluded.llave_hash, prefs = excluded.prefs,
+          prueba = excluded.prueba, ultima_pausa = excluded.ultima_pausa, actualizado_en = now(), fallas = 0, baja_en = null, baja_motivo = null returning id`;
+      if (x.id !== c.id) {
+        await tx`insert into public.avisos_estado (celular_id, tipo, activo, ultimo, en_pausa) select ${x.id}, tipo, activo, ultimo, en_pausa from public.avisos_estado where celular_id = ${c.id} on conflict do nothing`;
+        await tx`insert into public.avisos_enviados (celular_id, tipo, clave) select ${x.id}, tipo, clave from public.avisos_enviados where celular_id = ${c.id} on conflict do nothing`;
+        await tx`update public.avisos_celulares set baja_en = coalesce(baja_en, now()), baja_motivo = coalesce(baja_motivo, 'reemplazada por una suscripción nueva del mismo celular') where id = ${c.id}`;
+      }
+      return x.id as string;
+    });
+    await anotar({ celular: nuevoId, evento: "reanotado", detalle: `${como(req, p.motivo, p.contexto)} · antes ${String(c.id).slice(0, 8)}`, prueba: c.prueba });
+    return json({ ok: true, llave });
+  }
+  if (p.accion === "permiso") {
+    await anotar({ celular: c.id, evento: "permiso", detalle: `el celular ${p.estado === "denied" ? "bloqueó" : "sacó"} el permiso de notificaciones · ${como(req, undefined, p.contexto)}`, prueba: c.prueba });
+    return json({ ok: true });
+  }
   if (p.accion === "baja") { await sql`delete from public.avisos_celulares where id = ${c.id}`; await anotar({ celular: c.id, evento: "baja_usuario", prueba: c.prueba }); return json({ ok: true }); }
   // Dado de baja por el servicio de avisos: la app lo detecta (410) y ofrece activar de nuevo.
   if (c.baja_en) return json({ error: "Los avisos de este celular se desactivaron: activalos de nuevo.", baja: true, cuando: new Date(c.baja_en).toISOString(), motivo: c.baja_motivo }, 410);

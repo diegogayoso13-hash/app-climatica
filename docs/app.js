@@ -2,7 +2,7 @@
 const SUPABASE_URL = "https://yoxioyszauoaqiwqrpae.supabase.co";
 const SUPABASE_KEY = "sb_publishable_vMJL1gkw0u3zBAbJODQNpw_TS0avBJi";
 const VIEJO_MIN = 20;              // minutos sin dato para considerar una lectura vieja
-const VERSION_APP = 27;            // tiene que ser igual a VERSION en sw.js
+const VERSION_APP = 28;            // tiene que ser igual a VERSION en sw.js
 const REFRESCO_MS = 2 * 60 * 1000; // se actualiza cada 2 minutos con la app abierta
 const TZ = "America/Montevideo";
 const raiz = document.getElementById("raiz");
@@ -169,7 +169,9 @@ let cartelesAbiertos = false; // pestana Mapa: carteles juntos (false) o despleg
 function barra(d, cd, ag) {
   const carteles = [];
   if (avisosDesactivados()) carteles.push(`<button type="button" class="cartel amarillo" data-reactivar-avisos="1">${ic("campana")}<span>${avCaido.motivo === "bloqueado"
-    ? "Tus avisos al celular se desactivaron: el celular bloqueó las notificaciones · Tocá para ver cómo habilitarlas" : "Tus avisos al celular se desactivaron · Tocá para activarlos de nuevo"}</span><span class="ir">${ic("chev")}</span></button>`);
+    ? "Tus avisos al celular se desactivaron: el celular bloqueó las notificaciones · Tocá para ver cómo habilitarlas"
+    : avCaido.motivo === "sin_permiso" ? "Tus avisos al celular se desactivaron: el navegador le sacó el permiso a Tu Faro · Tocá para activarlos de nuevo"
+    : "Tus avisos al celular se desactivaron · Tocá para activarlos de nuevo"}</span><span class="ir">${ic("chev")}</span></button>`);
   const rob = robotAvisosCaido(d);
   if (rob) carteles.push(`<button type="button" class="cartel amarillo" data-ir="sec-robot">${ic("alerta")}<span>Los avisos al celular pueden no estar funcionando · desde ${rob.desde ? fechaHoraCorta(rob.desde) : "hace mucho"}</span><span class="ir">${ic("chev")}</span></button>`);
   if (sinSenal) carteles.push(`<div class="cartel rojo">${ic("sinSenal")}<span>Sin señal – mostrando datos guardados de las ${fechaHora(sinSenal)} (${hace(sinSenal)}). Pueden estar viejos.</span></div>`);
@@ -1122,9 +1124,23 @@ let avReg = leerLocal("avisos_reg"); // { endpoint, llave } si este celular esta
 // Lo que ELIGIO la persona: se borra solo con "Desactivar avisos". Si quiere avisos y el celular ya no esta anotado,
 // la app lo dice ("Tus avisos al celular se desactivaron") en vez de apagarlos en silencio.
 let avQuiere = leerLocal("avisos_quiere") ?? (avReg ? true : false); if (avReg) guardarLocal("avisos_quiere", true);
-let avCaido = leerLocal("avisos_caidos"); // { motivo: "bloqueado" | "sin_suscripcion" | "servicio", desde }
+let avCaido = leerLocal("avisos_caidos"); // { motivo: "bloqueado" | "sin_permiso" | "sin_suscripcion" | "servicio", desde }
+// v28: la direccion y la llave tambien quedan en una cajita (IndexedDB) que el sw puede leer, para volver a anotarse
+// solo si el navegador cambia la suscripcion con la app cerrada (sw.js, "pushsubscriptionchange").
+function kv(modo, hacer) {
+  return new Promise((ok, mal) => {
+    const r = indexedDB.open("tu-faro", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("kv");
+    r.onerror = () => mal(r.error);
+    r.onsuccess = () => { const db = r.result, t = db.transaction("kv", modo), q = hacer(t.objectStore("kv")); t.oncomplete = () => { db.close(); ok(q.result); }; t.onerror = () => { db.close(); mal(t.error); }; };
+  });
+}
+function guardarReg(r) {
+  avReg = r; guardarLocal("avisos_reg", r);
+  if ("indexedDB" in window) kv("readwrite", (st) => r ? st.put({ endpoint: r.endpoint, llave: r.llave, url: AVISOS_URL, vapid: VAPID_PUBLICA }, "avisos") : st.delete("avisos")).catch(() => {});
+}
 function avisosSeCayeron(motivo) {
-  avReg = null; guardarLocal("avisos_reg", null);
+  guardarReg(null);
   if (avQuiere) { avCaido = { motivo, desde: avCaido?.desde ?? new Date().toISOString() }; guardarLocal("avisos_caidos", avCaido); }
   if (ultimos) render(ultimos);
 }
@@ -1157,8 +1173,12 @@ function pintarAvisos() {
   if (!soportaPush() && !ios) avMsj("Este navegador no permite avisos. En Android usá Chrome; en iPhone, Safari con Tu Faro en la pantalla de inicio.");
   else if (ios && !anotado) avMsj("");
   else if (anotado && Notification.permission === "denied") avMsj("Los avisos están bloqueados en este celular. Habilitalos en los ajustes del celular (ver \"¿No te llegan?\").", true);
-  else if (anotado) avMsj(`Avisos activados en este celular${enCompu ? " (modo prueba: solo recibe avisos de prueba)" : ""}.`);
+  else if (anotado) {
+    const ra = leerLocal("avisos_reanotada"), reciente = ra && Date.now() - new Date(ra.cuando).getTime() < 30 * 864e5;
+    avMsj(`Avisos activados en este celular${enCompu ? " (modo prueba: solo recibe avisos de prueba)" : ""}.${reciente ? ` Se volvió a anotar sola el ${fDM.format(new Date(ra.cuando))} a las ${hora(ra.cuando)} (${MOTIVO_CORTO[ra.motivo] ?? ra.motivo}).` : ""}`);
+  }
   else if (avisosDesactivados()) avMsj(avCaido.motivo === "bloqueado" ? "Tus avisos se desactivaron: el celular bloqueó las notificaciones de Tu Faro. Habilitalas en los ajustes del celular (ver \"¿No te llegan?\") y tocá \"Activar avisos\"."
+    : avCaido.motivo === "sin_permiso" ? "Tus avisos se desactivaron: el navegador le sacó el permiso de notificaciones a Tu Faro. Tocá \"Activar avisos\" y aceptá el permiso: quedan las mismas opciones que tenías."
     : `Tus avisos se desactivaron solos${avCaido.motivo === "servicio" ? " (el servicio de avisos dijo que la suscripción de este celular ya no existe)" : " (el celular borró la suscripción)"}. Tocá "Activar avisos": quedan las mismas opciones que tenías.`, true);
   else if (!avEl("av-estado").classList.contains("error-form")) avMsj("Apagados. Tocá \"Activar avisos\" para elegir cuáles querés.");
   for (const c of document.querySelectorAll("[data-av]")) c.checked = !!avCfg.avisos[c.dataset.av];
@@ -1177,11 +1197,12 @@ async function suscripcion() {
   const reg = await navigator.serviceWorker.ready;
   return { reg, sub: await reg.pushManager.getSubscription() };
 }
-async function altaAvisos(sub) {
+const contexto = () => instalada() ? "app" : "navegador";
+async function altaAvisos(sub, motivo) {
   const j = sub.toJSON();
-  const r = await llamarAvisos({ accion: "alta", endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth, prefs: prefsAvisos(), ...(enCompu ? { prueba: true } : {}) });
+  const r = await llamarAvisos({ accion: "alta", endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth, prefs: prefsAvisos(), ...(enCompu ? { prueba: true } : {}), ...(motivo ? { motivo, contexto: contexto() } : {}) });
   if (!r.ok) throw new Error(r.error ?? `error ${r.estado}`);
-  avReg = { endpoint: j.endpoint, llave: r.llave }; guardarLocal("avisos_reg", avReg);
+  guardarReg({ endpoint: j.endpoint, llave: r.llave });
   avQuiere = true; guardarLocal("avisos_quiere", true); avCaido = null; guardarLocal("avisos_caidos", null);
   if (ultimos) render(ultimos);
 }
@@ -1193,7 +1214,7 @@ async function activarAvisos() {
     avMsj("Anotando este celular…");
     let { reg, sub } = await suscripcion();
     if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64aBytes(VAPID_PUBLICA) });
-    await altaAvisos(sub);
+    await altaAvisos(sub, avCaido ? "activada_de_nuevo" : "primera_vez");
     avMsj("");
   } catch (e) { avMsj(e.message ?? "No se pudo activar.", true); }
   b.disabled = false; pintarAvisos();
@@ -1210,9 +1231,9 @@ function sincronizarAvisos() { // al cambiar algo, se actualiza en Supabase (con
   clearTimeout(avTimer);
   avTimer = setTimeout(async () => {
     try {
+      avReg = leerLocal("avisos_reg"); if (!avReg) { pintarAvisos(); return; } // otra ventana de la app ya la cambio
       const r = await llamarAvisos({ accion: "actualizar", endpoint: avReg.endpoint, llave: avReg.llave, prefs: prefsAvisos() });
-      if (r.estado === 410) { const { sub } = await suscripcion(); await sub?.unsubscribe().catch(() => {}); avisosSeCayeron("servicio"); }
-      else if (r.estado === 403) { const { sub } = await suscripcion(); if (sub) await altaAvisos(sub); else avisosSeCayeron("sin_suscripcion"); }
+      if (r.estado === 410 || r.estado === 403) await conCerrojo(() => caida(r.estado === 410 ? "servicio_410" : "servidor_no_la_tenia"));
       else if (!r.ok) throw new Error(r.error);
       pintarAvisos();
     } catch (e) { avMsj(`No se pudo guardar el cambio en el servidor (${e.message ?? "sin conexión"}). Se reintenta al abrir la app.`, true); }
@@ -1229,8 +1250,12 @@ for (const id of ["av-desde", "av-hasta"]) avEl(id).addEventListener("change", (
 avEl("btn-av-probar").addEventListener("click", async (ev) => {
   ev.target.disabled = true; avMsj("Mandando un aviso de prueba…");
   try {
+    avReg = leerLocal("avisos_reg"); if (!avReg) throw new Error("Este celular ya no está anotado: activá los avisos de nuevo.");
     const r = await llamarAvisos({ accion: "probar", endpoint: avReg.endpoint, llave: avReg.llave });
-    if (r.estado === 410 || r.estado === 403) { if (r.estado === 410) { const { sub } = await suscripcion(); await sub?.unsubscribe().catch(() => {}); } avisosSeCayeron(r.estado === 410 ? "servicio" : "sin_suscripcion"); throw new Error(r.error ?? "Este celular ya no está anotado: activá los avisos de nuevo."); }
+    if (r.estado === 410 || r.estado === 403) {
+      const ok = await conCerrojo(() => caida(r.estado === 410 ? "servicio_410" : "servidor_no_la_tenia"));
+      throw new Error(ok ? "La suscripción de este celular se había caído y se volvió a anotar sola. Tocá \"Probar\" de nuevo." : (r.error ?? "Este celular ya no está anotado: activá los avisos de nuevo."));
+    }
     if (!r.ok) throw new Error(r.error);
     avMsj("Aviso de prueba enviado: debería llegar en unos segundos.");
   } catch (e) { avMsj(e.message ?? "No se pudo mandar.", true); }
@@ -1240,20 +1265,82 @@ avEl("btn-av-baja").addEventListener("click", async (ev) => {
   ev.target.disabled = true;
   try { await llamarAvisos({ accion: "baja", endpoint: avReg.endpoint, llave: avReg.llave }); } catch { /* si no hay conexion, igual se borra solo cuando el robot vea que no existe */ }
   try { const { sub } = await suscripcion(); await sub?.unsubscribe(); } catch { /* nada */ }
-  avReg = null; guardarLocal("avisos_reg", null); avCfg = { ...AV_DEFECTO }; guardarLocal("avisos_cfg", avCfg);
+  guardarReg(null); guardarLocal("avisos_reanotada", null); avCfg = { ...AV_DEFECTO }; guardarLocal("avisos_cfg", avCfg);
   avQuiere = false; guardarLocal("avisos_quiere", false); avCaido = null; guardarLocal("avisos_caidos", null); // desactivado A PROPOSITO: sin cartel
   ev.target.disabled = false; avMsj("Avisos desactivados en este celular."); pintarAvisos(); if (ultimos) render(ultimos);
 });
-// Al abrir: si el navegador cambio la suscripcion (o la borro), se vuelve a anotar o se olvida.
+// ---------- v28: volver a anotarse SOLA ----------
+// Si la persona quiere avisos y el permiso de notificaciones sigue dado, la app se vuelve a anotar sola (mismas opciones,
+// sin preguntar nada) cuando: el celular perdio la suscripcion, el servicio de avisos (Google/Mozilla/Apple) la dio de
+// baja (410), el navegador la cambio, o el servidor no tenia este celular. Se revisa al abrir y al volver a la app.
+// Si el permiso NO esta dado, no se puede (el navegador exige un toque): queda el cartel "Tus avisos ... se desactivaron".
+// Dos ventanas (o el sw) nunca a la vez; y si el servicio de avisos se cuelga, a los 45 s se suelta (se reintenta la proxima vez).
+const conTope = (pr, ms) => Promise.race([pr, new Promise((_, mal) => setTimeout(() => mal(new Error("el servicio de avisos no contestó")), ms))]);
+const conCerrojo = (f) => navigator.locks?.request ? navigator.locks.request("tu-faro-avisos", () => conTope(f(), 45000)) : conTope(f(), 45000);
+const MOTIVO_CORTO = { sin_suscripcion: "el celular había perdido la suscripción", servicio_410: "el servicio de avisos la había dado de baja",
+  cambio_navegador: "el navegador la cambió", servidor_no_la_tenia: "el servidor no tenía este celular" };
+async function reanotar(motivo, viejo, tirar) {
+  const { reg } = await suscripcion();
+  let sub = await reg.pushManager.getSubscription();
+  if (sub && tirar && sub.endpoint === tirar) { await sub.unsubscribe().catch(() => {}); sub = null; } // SOLO la que murio (nunca otra)
+  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64aBytes(VAPID_PUBLICA) });
+  const j = sub.toJSON();
+  let hecho = false;
+  if (viejo?.llave) { // con la llave de la anterior: el servidor pasa todo a la nueva (opciones, lo ya avisado, la pausa)
+    const r = await llamarAvisos({ accion: "cambio", endpoint: viejo.endpoint, llave: viejo.llave, nuevo: { endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth }, motivo, contexto: contexto() });
+    if (r.ok && r.llave) { guardarReg({ endpoint: j.endpoint, llave: r.llave }); hecho = true; }
+    else if (r.estado !== 403 && r.estado !== 400) throw new Error(r.error ?? `error ${r.estado}`);
+  }
+  if (!hecho) await altaAvisos(sub, motivo);
+  avQuiere = true; guardarLocal("avisos_quiere", true); avCaido = null; guardarLocal("avisos_caidos", null);
+  guardarLocal("avisos_reanotada", { cuando: new Date().toISOString(), motivo });
+  return true;
+}
+// El servidor dijo que esta suscripcion no va mas (410) o no la conoce (403): con permiso, se anota sola; si no, cartel.
+async function caida(motivo) {
+  const viejo = leerLocal("avisos_reg");
+  if (Notification.permission === "granted" && avQuiere) {
+    await reanotar(motivo, motivo === "servidor_no_la_tenia" ? null : viejo, motivo === "servicio_410" ? viejo?.endpoint : null);
+    pintarAvisos(); if (ultimos) render(ultimos); return true;
+  }
+  avisosSeCayeron(Notification.permission === "denied" ? "bloqueado" : motivo === "servicio_410" ? "servicio" : "sin_permiso");
+  return false;
+}
+let revisadaEn = 0, revisando = false;
 async function revisarSuscripcion() {
-  if (!avReg || !soportaPush()) return;
+  if (!soportaPush() || revisando) return;
+  revisando = true; revisadaEn = Date.now();
   try {
-    const { sub } = await suscripcion();
-    if (!sub || Notification.permission !== "granted") avisosSeCayeron(Notification.permission === "denied" ? "bloqueado" : "sin_suscripcion"); // antes: se apagaban en silencio
-    else if (sub.endpoint !== avReg.endpoint) await altaAvisos(sub);
-    else sincronizarAvisos();
-  } catch { /* sin conexion: se reintenta la proxima vez */ }
-  pintarAvisos();
+    await conCerrojo(async () => {
+      avReg = leerLocal("avisos_reg"); avQuiere = leerLocal("avisos_quiere") ?? !!avReg; avCaido = leerLocal("avisos_caidos"); // pudo cambiarlo otra ventana
+      if (!avQuiere) return;
+      const { sub } = await suscripcion();
+      // Si el sw ya se volvio a anotar con la app cerrada, se toma lo que dejo.
+      const k = "indexedDB" in window ? await kv("readonly", (st) => st.get("avisos")).catch(() => null) : null;
+      if (k?.endpoint && k.llave && sub?.endpoint === k.endpoint && avReg?.endpoint !== k.endpoint) {
+        guardarReg({ endpoint: k.endpoint, llave: k.llave }); avCaido = null; guardarLocal("avisos_caidos", null);
+        if (k.reanotada) guardarLocal("avisos_reanotada", k.reanotada);
+      } else if (avReg && !k && "indexedDB" in window) guardarReg(avReg); // celulares que venian de la v27: se llena la cajita
+      const perm = Notification.permission;
+      if (perm !== "granted") { // sin permiso no se puede volver a anotar sola: se anota en el registro y queda el cartel
+        if (avReg) { llamarAvisos({ accion: "permiso", endpoint: avReg.endpoint, llave: avReg.llave, estado: perm, contexto: contexto() }).catch(() => {}); avisosSeCayeron(perm === "denied" ? "bloqueado" : "sin_permiso"); }
+        return;
+      }
+      if (!avReg) { // se habia caido antes (o con una version vieja): se anota sola
+        const serv = avCaido?.motivo === "servicio";
+        await reanotar(serv ? "servicio_410" : "sin_suscripcion", null, serv ? sub?.endpoint : null); return;
+      }
+      if (!sub) { await reanotar("sin_suscripcion", avReg); return; }
+      if (sub.endpoint !== avReg.endpoint) { await reanotar("cambio_navegador", avReg); return; }
+      const r = await llamarAvisos({ accion: "actualizar", endpoint: avReg.endpoint, llave: avReg.llave, prefs: prefsAvisos() });
+      if (r.estado === 410) await reanotar("servicio_410", avReg, avReg.endpoint);
+      else if (r.estado === 403) await reanotar("servidor_no_la_tenia", null);
+    });
+  } catch { // sin conexion u otro problema: se reintenta al volver a la app. Si quedo SIN suscripcion, que se vea (cartel).
+    try { const { sub } = await suscripcion(); if (!sub && leerLocal("avisos_reg")) avisosSeCayeron("sin_suscripcion"); } catch { /* nada */ }
+  }
+  revisando = false;
+  pintarAvisos(); if (ultimos) render(ultimos);
 }
 // Tocar un aviso abre la app en la seccion que corresponde.
 function irDesdeAviso(id) {
@@ -1293,7 +1380,7 @@ if (!window.MODO_PRUEBA) { // la pagina de pruebas (solo en la compu) usa las fu
   if (cache) render(cache.d);
   actualizar();
   setInterval(() => { if (document.visibilityState === "visible") actualizar(); }, REFRESCO_MS);
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") actualizar(); });
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { actualizar(); if (Date.now() - revisadaEn > 10 * 60000) revisarSuscripcion(); } });
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then((reg) => { revisarSuscripcion(); vigilarVersion(reg); }).catch(() => {});
 }
 

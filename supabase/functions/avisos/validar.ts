@@ -39,17 +39,29 @@ export function validarPrefs(x: any): { prefs: Prefs } | { error: string } {
 
 const b64Largo = (s: unknown, bytes: number) => { if (typeof s !== "string" || !/^[A-Za-z0-9_-]+$/.test(s) || s.length > 200) return false; try { return b64u.dec(s).length === bytes; } catch { return false; } };
 export const LLAVE = /^[A-Za-z0-9_-]{43}$/; // 32 bytes al azar
+// v28: por que se anota un celular y desde donde (listas cerradas, nada de texto libre).
+export const MOTIVOS = ["primera_vez", "activada_de_nuevo", "sin_suscripcion", "servicio_410", "cambio_navegador", "servidor_no_la_tenia"] as const;
+export const AUTOMATICOS = ["sin_suscripcion", "servicio_410", "cambio_navegador", "servidor_no_la_tenia"]; // se anoto SOLA (sin que la persona toque nada)
+export const CONTEXTOS = ["app", "navegador", "sw"] as const;
+const suscripcionValida = (x: any) => x && typeof x === "object" && !Array.isArray(x) && Object.keys(x).sort().join() === "auth,endpoint,p256dh"
+  && typeof x.endpoint === "string" && x.endpoint.length <= 800 && servicioValido(x.endpoint) && b64Largo(x.p256dh, 65) && b64Largo(x.auth, 16);
 
 /** Pedido de la app: { accion, endpoint, ... }. Devuelve el pedido limpio o el error. */
 export function validarPedido(x: any): { pedido: any } | { error: string } {
   if (!x || typeof x !== "object" || Array.isArray(x)) return { error: "pedido inválido" };
   const acc = x.accion;
-  if (!["alta", "actualizar", "baja", "probar"].includes(acc)) return { error: "acción inválida" };
+  if (!["alta", "actualizar", "baja", "probar", "cambio", "permiso"].includes(acc)) return { error: "acción inválida" };
   if (typeof x.endpoint !== "string" || x.endpoint.length > 800 || !servicioValido(x.endpoint)) return { error: "dirección de avisos inválida" };
-  const permitidas: Record<string, string[]> = { alta: ["accion", "endpoint", "p256dh", "auth", "prefs", "prueba"], actualizar: ["accion", "endpoint", "llave", "prefs"],
-    baja: ["accion", "endpoint", "llave"], probar: ["accion", "endpoint", "llave"] };
+  const permitidas: Record<string, string[]> = { alta: ["accion", "endpoint", "p256dh", "auth", "prefs", "prueba", "motivo", "contexto"], actualizar: ["accion", "endpoint", "llave", "prefs"],
+    baja: ["accion", "endpoint", "llave"], probar: ["accion", "endpoint", "llave"],
+    cambio: ["accion", "endpoint", "llave", "nuevo", "motivo", "contexto"], // v28: la misma persona pasa a una suscripcion nueva (con la llave de la vieja)
+    permiso: ["accion", "endpoint", "llave", "estado", "contexto"] };            // v28: el celular saco el permiso de notificaciones (solo se anota)
   const sobran = Object.keys(x).filter((k) => !permitidas[acc].includes(k));
   if (sobran.length) return { error: `datos no permitidos: ${sobran.slice(0, 3).join(", ")}` };
+  if (x.motivo !== undefined && !MOTIVOS.includes(x.motivo)) return { error: "motivo inválido" };
+  if (x.contexto !== undefined && !CONTEXTOS.includes(x.contexto)) return { error: "contexto inválido" };
+  if (acc === "cambio" && (!suscripcionValida(x.nuevo) || x.motivo === undefined)) return { error: "suscripción nueva inválida" };
+  if (acc === "permiso" && x.estado !== "denied" && x.estado !== "default") return { error: "estado de permiso inválido" };
   if (acc === "alta") {
     if (!b64Largo(x.p256dh, 65) || !b64Largo(x.auth, 16)) return { error: "claves del navegador inválidas" };
     if (x.prueba !== undefined && typeof x.prueba !== "boolean") return { error: "dato de prueba inválido" };

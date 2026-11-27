@@ -7,6 +7,10 @@
 //  EN PAUSA (v26): si un aviso prendido no se puede vigilar porque falta el dato hace mucho (ver pausas()), llega UN
 //      aviso silencioso que nombra todo lo que se pauso en esa pasada, y otro cuando vuelve. En silencio no se manda
 //      nada; al terminar sale lo que siga en pausa (lo que se pauso y volvio durante el silencio no se avisa).
+//  ESPACIO (v28): como maximo UN aviso de pausa cada 3 h por celular (en pausa y activo de nuevo van juntos si coinciden).
+//      Mientras tanto no se anota nada nuevo: se compara siempre contra lo ULTIMO QUE SE AVISO. Si se corta y vuelve
+//      dentro de las 3 h, no sale nada; si sigue distinto, sale al cumplirse las 3 h. Los avisos de verdad
+//      (viento, marea, tramo, niebla, SMN, canal) NO tienen este limite.
 import type { Prefs, Tipo } from "./validar.ts";
 
 export const VIEJO_MS = 20 * 60000, HORA_MS = 3600e3;
@@ -28,6 +32,7 @@ export type Mensaje = { tipo: Tipo | "pausa"; titulo: string; cuerpo: string; ir
 
 // ---------- en pausa ----------
 // Cortes (iguales en la app: docs/app.js PAUSA_*). Entre 20 min y 1 h el aviso no se evalua pero todavia no se avisa la pausa.
+export const PAUSA_ESPACIO_MS = 3 * HORA_MS_; // minimo entre dos avisos de pausa al mismo celular
 export const PAUSA_MS = 60 * 60000, PAUSA_NIEBLA_MS = 18 * HORA_MS_, PAUSA_SMN_MS = 60 * 60000, PAUSA_CANAL_MS = 3 * HORA_MS_;
 export type Pausa = { desde: number | null; texto: string; tramos?: string[] };
 const desdeTxt = (d: Datos, t: number | null) => t == null ? "sin datos" : `desde las ${hm(t)}${d.ahora - t > 20 * HORA_MS_ ? ` del ${diaMes(t)}` : ""}`;
@@ -116,22 +121,23 @@ function textoPausas(pz: Partial<Record<Tipo, Pausa>>, tipos: Tipo[]) {
   if (t.includes("viento") && t.includes("marea") && pz.viento!.desde === pz.marea!.desde)
     partes.push(`Viento y marea: Norden sin datos ${pz.viento!.texto.replace(/^Norden sin viento /, "")}`);
   for (const x of t) if (!(partes.length && (x === "viento" || x === "marea"))) partes.push(`${NOMBRE_AV[x]}: ${pz[x]!.texto}`);
-  return `${partes.join(" · ")}. Abrí la app para ver.`;
+  return partes.join(" · ");
 }
 function textoVuelta(d: Datos, p: Prefs, c: ReturnType<typeof condiciones>, tipos: Tipo[]) {
   const t = ORDEN.filter((x) => tipos.includes(x));
   return t.map((x) => {
     if (x === "viento" && d.viento) return `viento (Norden ${n0(d.viento.v)} kn${d.viento.g != null ? `, ráfaga ${n0(d.viento.g)}` : ""}${c.viento?.si ? ", sobre tu límite" : ""})`;
     if (x === "marea" && d.marea.norden) return `marea (Norden ${n2(d.marea.norden.v)} m${c.marea?.si ? ", bajo tu mínimo" : ""})`;
-    return NOMBRE_AV[x].toLowerCase();
+    return NOMBRE_AV[x].replace(/^./, (l) => l.toLowerCase()); // "alertas SMN", "niebla"…
   }).join(" · ").replace(/^./, (l) => l.toUpperCase());
 }
 
 /**
  * estado: lo guardado de este celular por tipo (null = el aviso recien se activo, para 1-2 es la "linea de base").
  * enviados: claves "tipo|clave" ya avisadas a este celular.
+ * ultimaPausa: cuando se le mando a este celular el ultimo aviso de pausa (ms), o null.
  */
-export function evaluar(d: Datos, p: Prefs, estado: Partial<Record<Tipo, Estado | null>>, enviados: Set<string>) {
+export function evaluar(d: Datos, p: Prefs, estado: Partial<Record<Tipo, Estado | null>>, enviados: Set<string>, ultimaPausa: number | null = null) {
   const mensajes: Mensaje[] = [], marcar: { tipo: Tipo; clave: string }[] = [], nuevoEstado: Partial<Record<Tipo, Estado | null>> = {};
   const silencio = enSilencio(p, d.ahora);
   // 1-2: eventos
@@ -166,9 +172,10 @@ export function evaluar(d: Datos, p: Prefs, estado: Partial<Record<Tipo, Estado 
     } else if (!r.si && st.activo) st.activo = false;              // se normalizo: puede volver a avisar
     nuevoEstado[tipo] = st;
   }
-  // En pausa / volvio (solo los avisos prendidos). En silencio no cambia nada: se resuelve al terminar.
+  // En pausa / volvio (solo los avisos prendidos). En silencio, o antes de 3 h del ultimo aviso de pausa, no cambia nada.
   const pz = pausas(d), seP: Tipo[] = [], vol: Tipo[] = [];
-  if (!silencio) for (const tipo of ORDEN) {
+  const espacio = ultimaPausa == null || d.ahora - ultimaPausa >= PAUSA_ESPACIO_MS;
+  if (!silencio && espacio) for (const tipo of ORDEN) {
     if (!p.avisos[tipo] || (tipo === "marea" && p.rioMin == null) || (tipo === "tramo" && p.calado == null)) continue; // apagado o sin su ajuste: no se usa
     const st: Estado = { ...(nuevoEstado[tipo] ?? estado[tipo] ?? { activo: false, ultimo: null }) };
     const enP = !!pz[tipo];
@@ -177,7 +184,9 @@ export function evaluar(d: Datos, p: Prefs, estado: Partial<Record<Tipo, Estado 
     (enP ? seP : vol).push(tipo);
   }
   const irA = (ts: Tipo[]) => IR[ORDEN.find((x) => ts.includes(x))!];
-  if (seP.length) mensajes.push({ tipo: "pausa", titulo: `Tu Faro · ${seP.length === 1 ? "Aviso en pausa" : "Avisos en pausa"}`, cuerpo: textoPausas(pz, seP), ir: irA(seP), ttl: 6 * 3600, silencioso: true });
-  if (vol.length) mensajes.push({ tipo: "pausa", titulo: `Tu Faro · ${vol.length === 1 ? "Aviso activo de nuevo" : "Avisos activos de nuevo"}`, cuerpo: textoVuelta(d, p, c, vol), ir: irA(vol), ttl: 6 * 3600, silencioso: true });
-  return { mensajes, marcar, estado: nuevoEstado };
+  // Un solo aviso (silencioso): lo que se pauso y, si coincide, lo que volvio.
+  if (seP.length) mensajes.push({ tipo: "pausa", titulo: `Tu Faro · ${seP.length === 1 ? "Aviso en pausa" : "Avisos en pausa"}`,
+    cuerpo: `${textoPausas(pz, seP)}${vol.length ? ` · Activo${vol.length === 1 ? "" : "s"} de nuevo: ${textoVuelta(d, p, c, vol)}` : ""}. Abrí la app para ver.`, ir: irA(seP), ttl: 6 * 3600, silencioso: true });
+  else if (vol.length) mensajes.push({ tipo: "pausa", titulo: `Tu Faro · ${vol.length === 1 ? "Aviso activo de nuevo" : "Avisos activos de nuevo"}`, cuerpo: textoVuelta(d, p, c, vol), ir: irA(vol), ttl: 6 * 3600, silencioso: true });
+  return { mensajes, marcar, estado: nuevoEstado, pausaEnviada: mensajes.some((m) => m.tipo === "pausa") };
 }
