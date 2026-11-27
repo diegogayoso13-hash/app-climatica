@@ -2,7 +2,7 @@
 const SUPABASE_URL = "https://yoxioyszauoaqiwqrpae.supabase.co";
 const SUPABASE_KEY = "sb_publishable_vMJL1gkw0u3zBAbJODQNpw_TS0avBJi";
 const VIEJO_MIN = 20;              // minutos sin dato para considerar una lectura vieja
-const VERSION_APP = 28;            // tiene que ser igual a VERSION en sw.js
+const VERSION_APP = 29;            // tiene que ser igual a VERSION en sw.js
 const REFRESCO_MS = 2 * 60 * 1000; // se actualiza cada 2 minutos con la app abierta
 const TZ = "America/Montevideo";
 const raiz = document.getElementById("raiz");
@@ -26,6 +26,7 @@ const fFH = new Intl.DateTimeFormat("es-UY", { timeZone: TZ, day: "2-digit", mon
 const hora = (t) => fH.format(new Date(t));
 const fechaHora = (t) => t ? fFH.format(new Date(t)) : "?";
 const minDesde = (t) => (Date.now() - new Date(t).getTime()) / 60000;
+const haceDe = (t) => { const m = Math.round(minDesde(t)); return m < 60 ? `de hace ${m} min` : m < 1440 ? `de hace ${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}` : `de hace ${Math.floor(m / 1440)} d`; }; // v29: edad del dato viejo
 const hace = (t) => { const m = Math.round(minDesde(t)); if (m < 1) return "recién"; if (m < 60) return `hace ${m} min`; const h = Math.floor(m / 60); return h < 24 ? `hace ${h} h ${m % 60} min` : `hace ${Math.floor(h / 24)} d`; };
 const esViejo = (t) => !t || minDesde(t) > VIEJO_MIN;
 const n1 = (x) => x == null ? "–" : (Math.round(x * 10) / 10).toLocaleString("es-UY", { useGrouping: false });
@@ -58,6 +59,7 @@ const IC = {
   lluvia: '<path d="M7 14a4 4 0 0 1-.5-8 6 6 0 0 1 11.5 1.5A3.5 3.5 0 0 1 17.5 14"/><path d="M9 17l-1 3M13 17l-1 3M17 17l-1 3"/>',
   lapiz: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M14 6l4 4"/>',
   ok: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  reloj: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
   tiempo: '<path d="M7 18a4 4 0 0 1-.6-7.96A6 6 0 0 1 18 10a4 4 0 0 1 0 8z"/><path d="M15 3.5v1.5M19.6 5.4l-1 1M21.5 10H20"/>',
   canal: '<circle cx="12" cy="5" r="2"/><path d="M12 7v14M5 12H3a9 9 0 0 0 18 0h-2M8 10h8"/>',
   mapa: '<path d="M9 4 3 6.5V20l6-2.5 6 2.5 6-2.5V4l-6 2.5z"/><path d="M9 4v13.5M15 6.5V20"/>',
@@ -80,7 +82,8 @@ const bf = (v) => v == null ? `<span class="bf f0">–</span>` : `<span class="b
 
 // ---------- datos ----------
 async function api(ruta) {
-  const r = await fetch(`${SUPABASE_URL}/rest/v1/${ruta}`, { headers: { apikey: SUPABASE_KEY }, cache: "no-store" });
+  // Tope de 25 s: si Supabase no contesta, no se queda esperando para siempre.
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/${ruta}`, { headers: { apikey: SUPABASE_KEY }, cache: "no-store", signal: AbortSignal.timeout(25000) });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   return r.json();
 }
@@ -98,7 +101,7 @@ async function bajarTodo() {
   const pedidos = {
     // siempre (cada 2 min)
     ultimas: api("ultimas_lecturas?select=*&order=estacion,tipo,ts.desc"),
-    fuentes: api("estado_fuentes?select=*"),
+    fuentes: api("estado_fuentes?select=*").catch(() => null), // v29: si falla SOLO el estado, lo demas se muestra igual (y el estado queda "sin comprobar")
     alertas: api(`alertas_smn?select=*&toca_zona=is.true&hasta=gt.${encodeURIComponent(ahora)}&order=desde`),
     novedades: api(`novedades_canal?select=*&or=(normalizada_en.is.null,normalizada_en.gt.${encodeURIComponent(hace7d)})&order=km.asc.nullsfirst`),
     pdfs: api("sohma_pdfs?select=*&order=leido_en.desc&limit=1"),
@@ -128,6 +131,8 @@ async function bajarTodo() {
     for (const l of nuevo.l24) m.set(l.estacion + "|" + l.ts, l);
     l24 = [...m.values()].filter((l) => Date.parse(l.ts) > ahoraMs - 864e5).sort((x, y) => x.ts.localeCompare(y.ts));
   }
+  estadoLlego = nuevo.fuentes != null;
+  if (!estadoLlego) nuevo.fuentes = previo?.fuentes ?? [];
   const d = { ...(previo ?? {}), ...nuevo, l24 };
   delete d.astro;
   return d;
@@ -174,7 +179,9 @@ function barra(d, cd, ag) {
     : "Tus avisos al celular se desactivaron · Tocá para activarlos de nuevo"}</span><span class="ir">${ic("chev")}</span></button>`);
   const rob = robotAvisosCaido(d);
   if (rob) carteles.push(`<button type="button" class="cartel amarillo" data-ir="sec-robot">${ic("alerta")}<span>Los avisos al celular pueden no estar funcionando · desde ${rob.desde ? fechaHoraCorta(rob.desde) : "hace mucho"}</span><span class="ir">${ic("chev")}</span></button>`);
-  if (sinSenal) carteles.push(`<div class="cartel rojo">${ic("sinSenal")}<span>Sin señal – mostrando datos guardados de las ${fechaHora(sinSenal)} (${hace(sinSenal)}). Pueden estar viejos.</span></div>`);
+  // v29: sin señal de verdad (el celular sin internet) vs. con señal pero el servidor no contesta o da error.
+  if (sinSenal && sinRed) carteles.push(`<div class="cartel rojo">${ic("sinSenal")}<span>Sin señal – mostrando datos guardados de las ${fechaHora(sinSenal)} (${hace(sinSenal)}). Pueden estar viejos.</span></div>`);
+  else if (sinSenal) carteles.push(`<div class="cartel amarillo">${ic("alerta")}<span>No se pueden traer datos nuevos · mostrando datos guardados de las ${fechaHora(sinSenal)} (${hace(sinSenal)}). El celular tiene señal: el problema es del servidor.</span></div>`);
   const al = d.alertas ?? [];
   if (al.length) carteles.push(`<button type="button" class="cartel rojo" data-ir="sec-alertas">${ic("alerta")}<span>${al.length === 1 ? "Alerta SMN vigente" : `${al.length} alertas SMN vigentes`}: ${esc([...new Set(al.map((a) => a.evento))].join(", "))}</span><span class="ir">${ic("chev")}</span></button>`);
   const n = cd.nuevas.size;
@@ -187,8 +194,23 @@ function barra(d, cd, ag) {
   // En la pestana Mapa, si hay mas de un cartel, se juntan en un renglon (rojo si alguno es rojo) para no achicar el mapa.
   const nivel = carteles.some((c) => c.includes("cartel rojo")) ? "rojo" : carteles.some((c) => c.includes("cartel amarillo")) ? "amarillo" : "azul";
   const junto = carteles.length > 1 ? `<button type="button" class="cartel ${nivel} carteles-junto" data-carteles="1" aria-expanded="${cartelesAbiertos}">${ic(nivel === "azul" ? "campana" : "alerta")}<span>${carteles.length} carteles · ${cartelesAbiertos ? "tocá para juntarlos" : "tocá para verlos"}</span><span class="ir">${ic("chev")}</span></button>` : "";
-  return `<header class="barra${carteles.length > 1 ? " varios" : ""}${cartelesAbiertos ? " abiertos" : ""}"><div class="barra-fila"><div class="marca">${ic("faro")}Tu Faro</div><span class="act">${sinSenal ? "Sin señal" : `Act. ${hora(Date.now())}`}</span></div>${junto}${carteles.join("")}</header>`;
+  return `<header class="barra${carteles.length > 1 ? " varios" : ""}${cartelesAbiertos ? " abiertos" : ""}"><div class="barra-fila"><div class="marca">${ic("faro")}Tu Faro</div><span class="act">${sinSenal && !sinRed ? "Sin datos nuevos" : sinSenal ? "Sin señal" : `Act. ${hora(Date.now())}`}</span></div>${junto}${carteles.join("")}</header>`;
 }
+
+// ---------- v29: Estado del robot SOLO con el dato fresco ----------
+// Al abrir se muestran los datos guardados: el "ultima vez que anduvo" de cada robot es VIEJO y, comparado con la hora de
+// ahora, todo parecia caido (rojo). Ahora: con el estado fresco (traido hace menos de 3 min) se muestra verde o rojo;
+// mientras tanto "comprobando…" (gris); sin señal, "sin señal: no se puede comprobar" (gris); con señal pero 1 min sin
+// poder traerlo (Supabase no contesta, error de permisos…), "No se pudo comprobar el estado" (amarillo). Rojo SOLO confirmado.
+const ESTADO_FRESCO_MS = 3 * 60000, ESTADO_ESPERA_MS = 60000;
+let estadoT = 0, esperaDesde = null, sinRed = false, estadoLlego = false;
+function estadoRobot(ahora = Date.now()) {
+  if (estadoT && ahora - estadoT < ESTADO_FRESCO_MS) return "fresco";
+  if (sinRed) return "sinSenal";
+  if (esperaDesde != null && ahora - esperaDesde >= ESTADO_ESPERA_MS) return "noSePudo";
+  return "comprobando";
+}
+const robotConProblema = (d) => estadoRobot() === "fresco" && (d.fuentes ?? []).some(malFuente);
 
 // ---------- avisos en pausa (MISMOS cortes y textos que el robot: supabase/functions/avisos/evaluar.ts, pausas()) ----------
 const PAUSA_MS = 60 * 60000, PAUSA_NIEBLA_MS = 18 * 3600e3, PAUSA_SMN_MS = 60 * 60000, PAUSA_CANAL_MS = 3 * 3600e3;
@@ -219,14 +241,14 @@ function pausasDatos(d, ahora = Date.now()) {
   if (viejo(sohma, PAUSA_CANAL_MS)) out.canal = { desde: sohma, texto: `no se pudo leer el aviso del SOHMA ${desde(sohma)}` };
   return out;
 }
-let PZ = {}; // pausas de la ultima actualizacion
+let PZ = {}; // pausas de la ultima actualizacion (v29: vacias mientras el estado no es fresco)
 const NOMBRE_AV = { viento: "viento", marea: "marea", tramo: "tramo en rojo", niebla: "niebla", smn: "alertas del SMN", canal: "novedades del canal" };
 // Prendido Y usable (marea necesita el minimo; tramo, el calado): si no se puede usar, no tiene sentido decir "en pausa".
 const avisoPrendido = (t) => typeof avReg !== "undefined" && !!avReg && !!avCfg?.avisos?.[t] && !(t === "marea" && lim.rioMin == null) && !(t === "tramo" && aguaAj.calado == null);
 const pausaNota = (t) => avisoPrendido(t) && PZ[t] ? `<p class="aviso-pausa">${ic("alerta")}<span><strong>Tu aviso de ${NOMBRE_AV[t]} al celular está en pausa:</strong> ${esc(PZ[t].texto)}.</span></p>` : "";
 // Robot de avisos: si lleva mas de 15 min sin correr bien, ningun aviso llega (ni el de "en pausa"). Solo importa si este celular tiene avisos.
 function robotAvisosCaido(d) {
-  if (typeof avReg === "undefined" || !avReg) return null;
+  if (typeof avReg === "undefined" || !avReg || estadoRobot() !== "fresco") return null; // v29: solo con el estado fresco
   const f = (d.fuentes ?? []).find((x) => x.fuente === "avisos"), t = f?.ultimo_ok ? new Date(f.ultimo_ok).getTime() : null;
   return t == null || Date.now() - t > ROBOT_AVISOS_MIN * 60000 ? { desde: t } : null;
 }
@@ -235,7 +257,7 @@ function vientoResumen(ix) {
   const [w] = ix.norden?.viento ?? [];
   if (w && !esViejo(w.ts)) return "";
   const [a] = ix.colonia_armada?.viento ?? [];
-  return `<button type="button" class="ir-renglon" data-ir="sec-norden">${ic("alerta")}<span>Viento: Norden sin dato ${w ? `desde las ${hora(w.ts)}` : "reciente"} · ${a && !esViejo(a.ts) ? `Armada Colonia (en tierra) ${n1(a.viento_kn)} kn` : "Armada Colonia también sin dato"}</span>${ic("chev")}</button>`;
+  return `<button type="button" class="ir-renglon" data-ir="sec-norden">${ic("alerta")}<span>Viento: Norden sin dato ${w ? `desde las ${hora(w.ts)} (${hace(w.ts)})` : "reciente"} · ${a && !esViejo(a.ts) ? `Armada Colonia (en tierra) ${n1(a.viento_kn)} kn, ${hace(a.ts)}` : `Armada Colonia también sin dato${a ? ` (el último es ${haceDe(a.ts)})` : ""}`}</span>${ic("chev")}</button>`;
 }
 function pintarPausasAjustes() {
   for (const el of document.querySelectorAll("[data-pausa]")) {
@@ -252,7 +274,7 @@ function norden(ix, pron6) {
   let respaldo = "";
   if (viejo) {
     const [a] = ix.colonia_armada?.viento ?? [];
-    respaldo = !esViejo(a?.ts) ? `<div class="respaldo"><strong>Otra estación: Armada, Colonia</strong> (en tierra, a ~20 km de Norden) · solo viento medio, sin ráfagas · ${hora(a.ts)}<br><span class="resp-val">${n1(a.viento_kn)} kn · ${flecha(a.dir_grados)} ${dirTexto(a.dir_grados)}</span></div>`
+    respaldo = !esViejo(a?.ts) ? `<div class="respaldo"><strong>Otra estación: Armada, Colonia</strong> (en tierra, a ~20 km de Norden) · solo viento medio, sin ráfagas · ${hora(a.ts)} (${hace(a.ts)})<br><span class="resp-val">${n1(a.viento_kn)} kn · ${flecha(a.dir_grados)} ${dirTexto(a.dir_grados)}</span></div>`
       : `<div class="respaldo">Otra estación: Armada, Colonia (en tierra) también sin dato nuevo.</div>`;
   }
   // Que decia el pronostico (hecho 6 h antes) para la hora de la ultima lectura.
@@ -382,6 +404,7 @@ const RIO = { sube: "sube", baja: "baja", igual: "se mantiene" };
 
 // ---------- textos largos: van detras de un (i) y tambien en Mas -> Fuentes y aclaraciones ----------
 const INFO = {
+  sesgo: ["Diferencia de los modelos", (det, dias) => `Sale de la tabla "¿Qué modelo acierta más en Norden?" (en Real contra pronóstico): error promedio con signo de los pronósticos de hasta 24 h, comparado con el viento medio medido en Norden${dias ? ` (${dias} días con datos)` : ""}.${det ? ` Por modelo: ${det} kn.` : ""} Aparece solo si la diferencia es de ${SESGO_MIN_KN} kn o más y hay al menos ${SESGO_MIN_DIAS} días con datos. Los números del pronóstico NO se corrigen. Ojo: Norden mide más viento que las otras estaciones de la zona (Colonia y Conchillas), así que la diferencia es contra lo que mide Norden.`],
   agua: ["Agua en el canal", () => `Agua disponible = profundidad del tramo (tabla "Anchos navegables" de la CARP, cero LIMB) + marea del tramo. La marea del tramo es la más baja de sus dos estaciones con dato de menos de ${VIEJO_MIN} min: si erramos, que muestre menos agua. Colores (con calado cargado): rojo, quedan menos que el margen bajo la quilla (mínimo 0,60 m, REMAGA 2019, art. 2.9); amarillo, hasta el margen + el colchón; verde, más; gris, sin marea reciente (nunca verde). Referencia, no reemplaza al práctico ni a la información oficial. Calcula con el calado del buque detenido: navegando, el buque se hunde un poco más (squat).`],
   tendencia: ["Tendencia próximas 3 h", () => `Predicción propia, no oficial: marea astronómica de cada estación (componentes calculadas con el historial de la CARP) corregida con la diferencia de ahora entre lo real y lo astronómico (el efecto del viento). Del lado seguro: predicción menos el error medido (${ERROR_TENDENCIA.map((e) => m2(e)).join(" / ")} m) a 1, 2 y 3 h. "Sube / baja / se mantiene" sale de la predicción sin restar (se mantiene si cambia menos de 5 cm). El mínimo esperado mira todos los tramos. Nada más allá de 3 h.`],
   limb: ["Cero LIMB y horas", () => "Las alturas de marea están en metros sobre el LIMB (Límite Inferior de la Media de todas las Bajamares), el cero que usa la CARP. Hora de Uruguay (UTC-3). Viento en nudos."],
@@ -692,7 +715,28 @@ const tiraHoras = (hs, marcarDia) => {
   let ant = fDiaClave.format(new Date(hs[0].t));
   return `<div class="tira">${cabecera}${hs.map((p) => { const k = fDiaClave.format(new Date(p.t)), n = marcarDia && k !== ant; ant = k; return columna(p, n); }).join("")}</div>`;
 };
-function pronostico(filas, config, vis) {
+// v29: diferencia de los modelos contra lo medido en Norden (ultimos 7 dias, "Promedio de los 3", pronosticos de 0 a 24 h).
+// Solo se avisa; los numeros del pronostico NO se corrigen.
+const SESGO_MIN_KN = 2, SESGO_MIN_DIAS = 5;
+const NOM_MOD = { ecmwf: "ECMWF", gfs: "GFS", icon: "ICON" };
+function sesgoModelos(err, ahora = Date.now()) {
+  const desde7 = new Date(ahora - 7 * 864e5).toISOString().slice(0, 10);
+  const de = (m) => {
+    const fs = (err ?? []).filter((e) => e.modelo === m && e.dia >= desde7 && e.horas_comparadas > 0);
+    const n = fs.reduce((x, f) => x + f.horas_comparadas, 0);
+    return n ? { ses: fs.reduce((x, f) => x + f.error_medio * f.horas_comparadas, 0) / n, dias: new Set(fs.map((f) => f.dia)).size } : null;
+  };
+  const p = de("promedio");
+  if (!p || p.dias < SESGO_MIN_DIAS || Math.round(Math.abs(p.ses) * 10) / 10 < SESGO_MIN_KN) return null;
+  return { ...p, modelos: Object.keys(NOM_MOD).map((m) => [m, de(m)]).filter(([, x]) => x) };
+}
+function notaSesgo(err) {
+  const s = sesgoModelos(err);
+  if (!s) return "";
+  const det = s.modelos.map(([m, x]) => `${NOM_MOD[m]} ${x.ses >= 0 ? "+" : "−"}${n1(Math.abs(x.ses))}`).join(" · ");
+  return `<p class="nota-sesgo">${ic("alerta")}<span>Últimos 7 días: los modelos pronosticaron en promedio <strong>${n1(Math.abs(s.ses))} kn ${s.ses < 0 ? "menos" : "más"}</strong> que lo medido en Norden. ${info("sesgo", det, s.dias)}</span></p>`;
+}
+function pronostico(filas, config, vis, err) {
   const punto = config?.find((c) => c.clave === "punto_pronostico")?.valor;
   const vm = visMapa(vis);
   const ph = porHora(filas).filter((p) => p.t >= Date.now() - 3600e3).map((p) => ({ ...p, vis: vm.get(p.t) ?? null }));
@@ -728,7 +772,7 @@ function pronostico(filas, config, vis) {
   const atrasadas = cv.filter((x) => x.atrasada).map((x) => x.mo);
   return `<section class="tarjeta" id="sec-pron">
     <h2 class="titulo">Pronóstico <span>próximas 24 h · ${esc(punto?.nombre ?? "Norden")}</span></h2>
-    ${tiraHoras(prox, true)}
+    ${notaSesgo(err)}${tiraHoras(prox, true)}
     ${pausaNota("niebla")}<p class="nota nota-vis">${sinVis ? "<strong>Visibilidad: sin dato.</strong>" : "Visibilidad pronosticada, no medida"}${atrasadas.length ? ` · <span class="corrida-vieja">${atrasadas.join(" y ")} atrasada${atrasadas.length > 1 ? "s" : ""}</span>` : ""} ${info("vis", corrVis)}</p>
     <div class="dias">${filasDia}</div>
     <p class="nota">Promedio de los modelos · ${corridas.join(" · ")} ${info("pronostico")}</p>
@@ -795,19 +839,23 @@ function otras(ix, nombre) {
   const filas = ["colonia", "conchillas", "carmelo"].map((id) => {
     const [w, wA] = ix[id]?.viento ?? [], [m, mA] = ix[id]?.marea ?? [];
     const vv = esViejo(w?.ts), mv = esViejo(m?.ts);
-    return `<details class="fila ${vv ? "viejo" : ""}" data-clave="fila-${id}"><summary>
-      <span class="nombre">${esc(nombre[id] ?? id)}<small>${w ? `${hora(w.ts)} · ${hace(w.ts)}` : "sin viento"}</small></span>
-      <span class="v ${vv ? "" : limV(w?.viento_kn)}">${n0(w?.viento_kn)}<small> kn</small></span>
-      <span class="r ${vv ? "" : limG(w?.rafaga_kn)}" style="color:var(--num, var(--suave))">r ${n0(w?.rafaga_kn)}</span>
-      <span class="m ${mv ? "" : limR(m?.marea_m)}" style="color:var(--num, var(--texto))">${flecha(w?.dir_grados)}${m2(m?.marea_m)}<small style="color:var(--suave)">m</small></span></summary>
+    // v29: el viento viejo va en gris y con su edad pegada al numero; la marea al dia mantiene su color.
+    const sub = w && !vv ? `${hora(w.ts)} · ${hace(w.ts)}` : m && !mv ? `marea ${hora(m.ts)} · ${hace(m.ts)}` : w ? `sin dato nuevo` : "sin viento";
+    const viento = !w ? `<span class="v vieja">–<small> kn</small></span><span class="r"></span>`
+      : vv ? `<span class="v vieja v-edad"><span class="num">${n0(w.viento_kn)}<small> kn</small></span><small class="edad">${haceDe(w.ts)}</small></span>`
+      : `<span class="v ${limV(w.viento_kn)}">${n0(w.viento_kn)}<small> kn</small></span><span class="r ${limG(w.rafaga_kn)}" style="color:var(--num, var(--suave))">r ${n0(w.rafaga_kn)}</span>`;
+    return `<details class="fila" data-clave="fila-${id}"><summary>
+      <span class="nombre">${esc(nombre[id] ?? id)}<small>${sub}</small></span>
+      ${viento}
+      <span class="m ${mv ? "vieja" : limR(m?.marea_m)}" style="color:var(--num, var(--texto))">${flecha(w?.dir_grados)}${m2(m?.marea_m)}<small style="color:var(--suave)">m</small></span></summary>
       <div class="detalle">Viento ${n1(w?.viento_kn)} kn${tend(w?.viento_kn, wA?.viento_kn, 0.5)} · ráfaga ${n1(w?.rafaga_kn)} kn · ${dirTexto(w?.dir_grados)} — ${w ? `${hora(w.ts)} (${hace(w.ts)})` : "sin dato"}<br>
-      Marea ${m2(m?.marea_m)} m${tend(m?.marea_m, mA?.marea_m, 0.005)} — ${m ? `${hora(m.ts)} (${hace(m.ts)})` : "sin dato"}${vv || mv ? `<br><strong>Dato viejo (más de ${VIEJO_MIN} min).</strong>` : ""}</div></details>`;
+      Marea ${m2(m?.marea_m)} m${tend(m?.marea_m, mA?.marea_m, 0.005)} — ${m ? `${hora(m.ts)} (${hace(m.ts)})` : "sin dato"}${vv || mv ? `<br><strong>${vv && mv ? "Viento y marea viejos" : vv ? "Viento viejo" : "Marea vieja"} (más de ${VIEJO_MIN} min): no se compara con lo de ahora.</strong>` : ""}</div></details>`;
   }).join("");
   const [a, aA] = ix.colonia_armada?.ambiente ?? [], [wa] = ix.colonia_armada?.viento ?? [];
-  const av = esViejo(a?.ts);
+  const av = esViejo(a?.ts), wav = esViejo(wa?.ts);
   const armada = `<details class="fila ${av ? "viejo" : ""}" data-clave="fila-armada"><summary>
-    <span class="nombre">Colonia (Armada)<small>en tierra · ${a ? `${hora(a.ts)} · ${hace(a.ts)}` : "sin dato"}</small></span>
-    <span class="v ${esViejo(wa?.ts) ? "" : limV(wa?.viento_kn)}">${n0(wa?.viento_kn)}<small> kn</small></span><span class="r">${n1(a?.temp_c)}°</span>
+    <span class="nombre">Colonia (Armada)<small>en tierra · ${a ? `${hora(a.ts)} · ${hace(a.ts)}` : "sin dato"}${wa && wav ? ` · viento ${haceDe(wa.ts)}` : ""}</small></span>
+    <span class="v ${wav ? "vieja" : limV(wa?.viento_kn)}">${n0(wa?.viento_kn)}<small> kn</small></span><span class="r">${n1(a?.temp_c)}°</span>
     <span class="m" style="font-size:.85rem">${n0(a?.presion_hpa)}<small style="color:var(--suave)">hPa</small></span></summary>
     <div class="detalle">Presión ${n1(a?.presion_hpa)} hPa${tend(a?.presion_hpa, aA?.presion_hpa, 0.2)} · temperatura ${n1(a?.temp_c)} °C · humedad ${n0(a?.humedad_pct)} %<br>
     Viento ${n1(wa?.viento_kn)} kn · ${dirTexto(wa?.dir_grados)} (sin ráfagas) — ${a ? `${hora(a.ts)} (${hace(a.ts)})` : "sin dato"}</div></details>`;
@@ -888,7 +936,7 @@ function realVsPron(d) {
     : `${dias < 3 ? `<p class="nota" style="margin-top:0"><strong>Todavía pocos datos (${dias} día${dias > 1 ? "s" : ""}).</strong> No sacar conclusiones hasta tener al menos una semana.</p>` : ""}
       <table class="ranking"><thead><tr><th>Modelo</th><th>Últimos 7 días</th><th>Últimos 30 días</th></tr></thead><tbody>
       ${filas.map((f) => `<tr style="${f.m === mejor && dias >= 3 ? "font-weight:700" : ""}"><td>${NOM[f.m]}</td><td>${celda(f.d7)}</td><td>${celda(f.d30)}</td></tr>`).join("")}</tbody></table>
-      <p class="nota">Error promedio del viento medio en Norden, pronósticos de hasta 24 h. Entre paréntesis: + se pasa, − se queda corto.</p>`;
+      <p class="nota">Error promedio del viento medio en Norden, pronósticos de hasta 24 h. Entre paréntesis: − = pronosticó menos viento del que hubo · + = pronosticó más.</p>`;
   return plegable("sec-rvp", "Real contra pronóstico", "gráfico y modelos", `<p class="nota" style="margin-top:0">Pronóstico = el que ya estaba disponible 6 horas antes de cada hora.</p>
     <div class="lectura" id="lec-rvp">Tocá el gráfico para ver cada valor.</div><div class="grafico">${graf}</div>
     <div class="leyenda"><span><i style="background:var(--acento)"></i>Real (Norden, nudos)</span><span><i style="background:var(--serie2)"></i>Pronóstico (promedio)</span><span><i style="background:var(--serie2);opacity:.3;height:10px"></i>Margen entre modelos</span></div>
@@ -920,6 +968,13 @@ function resumenComparacion(d) {
 }
 function robot(d) {
   const f = d.fuentes ?? [];
+  const er = estadoRobot();
+  if (er !== "fresco") { // v29: sin el dato fresco no se dice ni verde ni rojo
+    const txt = er === "sinSenal" ? "sin señal: no se puede comprobar" : er === "noSePudo" ? `No se pudo comprobar el estado · ${estadoT ? hora(estadoT) : "nunca"}` : "comprobando…";
+    const cl = er === "noSePudo" ? "duda" : "gris";
+    return plegable("sec-robot", "Estado del robot", txt,
+      `${er === "noSePudo" ? `<p class="nota" style="margin-top:0">Hay señal pero no se pudo traer el estado del robot${estadoT ? ` (última vez comprobado: ${hora(estadoT)})` : ""}. Se sigue intentando cada 2 minutos.</p>` : ""}<ul class="fuentes">${f.map((x) => `<li><span class="${cl}">${ic(er === "noSePudo" ? "alerta" : "reloj")}</span><span>${esc(NOMBRE_FUENTE[x.fuente] ?? x.fuente)}: ${er === "noSePudo" ? "sin comprobar" : txt}</span></li>`).join("")}</ul>`);
+  }
   const mal = malFuente;
   const malas = f.filter(mal).length;
   return plegable("sec-robot", "Estado del robot", malas ? `${malas} con problemas` : "todo en orden",
@@ -1002,18 +1057,18 @@ function render(d) {
   const abiertosAhora = new Set([...raiz.querySelectorAll("details[data-clave][open]")].map((x) => x.dataset.clave));
   const cerradosAhora = new Set([...raiz.querySelectorAll("details.radioaviso[data-clave]:not([open])")].map((x) => x.dataset.clave));
   const ix = indexar(d.ultimas ?? []);
-  PZ = pausasDatos(d);
+  PZ = estadoRobot() === "fresco" ? pausasDatos(d) : {};
   const nombre = Object.fromEntries((d.estaciones ?? []).map((e) => [e.id, e.nombre]));
   const cd = canalDatos(d);
   const ag = canalAgua(d, ix, aguaAj, cd);
-  const robotMal = (d.fuentes ?? []).some(malFuente);
+  const er = estadoRobot(), robotMal = robotConProblema(d), robotDuda = er === "noSePudo";
   if (ajustesNodo.isConnected) ajustesNodo.remove(); // el formulario se conserva entre actualizaciones (no se pierde lo que estas escribiendo)
   raiz.innerHTML = barra(d, cd, ag.c) + `<main>
-    <div class="pestana" data-p="tiempo">${norden(ix, d.pron6 ?? [])}${pronostico(d.pronostico ?? [], d.config, d.vis ?? [])}${realVsPron(d)}${marea(d.l24 ?? [])}${otras(ix, nombre)}${alertasSec(d)}</div>
+    <div class="pestana" data-p="tiempo">${norden(ix, d.pron6 ?? [])}${pronostico(d.pronostico ?? [], d.config, d.vis ?? [], d.errores ?? [])}${realVsPron(d)}${marea(d.l24 ?? [])}${otras(ix, nombre)}${alertasSec(d)}</div>
     <div class="pestana" data-p="canal">${ag.resumen}<button type="button" class="ver-mapa" data-pestana="mapa">Ver en el mapa →</button>${ag.tramos}${canal(d, cd)}${remagaSecs(d, ix, aguaAj)}</div>
     <div class="pestana" data-p="mapa"></div>
     <div class="pestana" data-p="mas"><div id="hueco-ajustes"></div>${robot(d)}${fuentesSec()}</div></main>
-    <nav class="pestanas" aria-label="Secciones">${PESTANAS.map(([p, n]) => `<button type="button" data-pestana="${p}" aria-current="${p === pestana ? "page" : "false"}">${ic(p)}<span>${n}</span>${p === "mas" && robotMal ? '<i class="punto-mas" title="El robot tiene un problema"></i>' : ""}</button>`).join("")}</nav>`;
+    <nav class="pestanas" aria-label="Secciones">${PESTANAS.map(([p, n]) => `<button type="button" data-pestana="${p}" aria-current="${p === pestana ? "page" : "false"}">${ic(p)}<span>${n}</span>${p === "mas" && robotMal ? '<i class="punto-mas" title="El robot tiene un problema"></i>' : p === "mas" && robotDuda ? '<i class="punto-mas amarillo" title="No se pudo comprobar el estado del robot"></i>' : ""}</button>`).join("")}</nav>`;
   raiz.querySelector("#hueco-ajustes").replaceWith(ajustesNodo);
   pintarPausasAjustes();
   verPestana(pestana, { arriba: false });
@@ -1062,17 +1117,28 @@ raiz.addEventListener("click", (ev) => {
 });
 
 // ---------- ciclo ----------
+// Al volver a la app con el estado viejo: "comprobando…" enseguida (no queda a la vista el verde/rojo de antes).
+function comprobandoAlVolver() { if (ultimos && estadoRobot() !== "fresco") render(ultimos); }
+let esperaTimer = null;
 async function actualizar() {
+  // v29: si el estado no es fresco, se empieza a contar la espera; al minuto, si no llego, pasa a "No se pudo comprobar".
+  if (estadoRobot() !== "fresco" && esperaDesde == null) esperaDesde = Date.now();
+  clearTimeout(esperaTimer);
+  esperaTimer = setTimeout(() => { if (ultimos && estadoRobot() === "noSePudo") render(ultimos); }, ESTADO_ESPERA_MS + 500);
   try {
     const d = await bajarTodo();
+    sinRed = false;
+    if (estadoLlego) { estadoT = Date.now(); esperaDesde = null; clearTimeout(esperaTimer); }
     guardarLocal("ultimos_datos", { t: Date.now(), d });
     sinSenal = null;
     render(d);
   } catch (e) {
+    // Sin señal de verdad (el pedido ni salio) vs. señal pero Supabase no contesta / da error.
+    sinRed = e instanceof TypeError || navigator.onLine === false;
     const c = leerLocal("ultimos_datos");
     sinSenal = c ? c.t : Date.now();
     if (c) render(c.d);
-    else raiz.innerHTML = `<p style="padding:16px">Sin señal y sin datos guardados todavía.</p>`;
+    else raiz.innerHTML = `<p style="padding:16px">${sinRed ? "Sin señal" : "No se pueden traer datos (el servidor no responde)"} y sin datos guardados todavía.</p>`;
   }
 }
 
@@ -1380,7 +1446,7 @@ if (!window.MODO_PRUEBA) { // la pagina de pruebas (solo en la compu) usa las fu
   if (cache) render(cache.d);
   actualizar();
   setInterval(() => { if (document.visibilityState === "visible") actualizar(); }, REFRESCO_MS);
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { actualizar(); if (Date.now() - revisadaEn > 10 * 60000) revisarSuscripcion(); } });
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { comprobandoAlVolver(); actualizar(); if (Date.now() - revisadaEn > 10 * 60000) revisarSuscripcion(); } });
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then((reg) => { revisarSuscripcion(); vigilarVersion(reg); }).catch(() => {});
 }
 

@@ -157,6 +157,12 @@
 .app .fila .m { text-align: right; display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
 .app .fila .m svg { width: 16px; height: 16px; }
 .app .fila.viejo .v, .app .fila.viejo .m { color: var(--suave); }
+.app .fila .v.vieja, .app .fila .m.vieja { color: var(--suave); } /* v29: viento o marea viejos por separado */
+.app .fila .v-edad { grid-column: span 2; display: flex; flex-direction: column; align-items: flex-end; line-height: 1.15; }
+.app .fila .v-edad .num { white-space: nowrap; }
+.app .fila .v-edad .edad { font-size: .72rem; font-weight: 400; color: var(--suave); white-space: nowrap; }
+.app .nota-sesgo { display: flex; gap: 8px; align-items: flex-start; font-size: .85rem; margin: 0 0 10px; padding: 6px 10px; border-left: 3px solid var(--l-amarillo); border-radius: 4px; background: color-mix(in srgb, var(--l-amarillo) 8%, transparent); }
+.app .nota-sesgo svg { flex: none; width: 16px; height: 16px; color: var(--l-amarillo); margin-top: 1px; }
 .app .detalle { padding: 0 0 12px; font-size: .85rem; color: var(--suave); }
 
 /* Desplegables */
@@ -191,6 +197,7 @@
 .app .fuentes { list-style: none; padding: 0; margin: 0; font-size: .85rem; }
 .app .fuentes li { display: flex; gap: 8px; align-items: center; padding: 6px 0; }
 .app .fuentes .ok { color: var(--l-verde); } .app .fuentes .mal { color: var(--l-rojo); }
+.app .fuentes .gris { color: var(--suave); } .app .fuentes .duda { color: var(--l-amarillo); } /* v29: comprobando / no se pudo comprobar */
 
 /* Pie */
 .app footer { max-width: 720px; margin: 0 auto; padding: 16px 16px 28px; font-size: .75rem; color: var(--suave); display: flex; gap: 12px; align-items: flex-start; }
@@ -294,6 +301,7 @@ body > #ajustes { display: none; } /* el formulario se muestra dentro de la pest
 .app .punto-gps { position: absolute; top: 9px; left: calc(50% + 9px); width: 12px; height: 12px; border-radius: 50%; background: var(--acento); border: 2px solid var(--barra); }
 .app[data-tema="noche"] .punto-gps { background: var(--texto); } /* fijo (sin titilar) y bien visible de noche */
 .app .punto-mas { position: absolute; top: 10px; left: calc(50% + 10px); width: 10px; height: 10px; border-radius: 50%; background: var(--l-rojo); border: 2px solid var(--barra); }
+.app .punto-mas.amarillo { background: var(--l-amarillo); } /* v29: no se pudo comprobar el estado */
 
 /* (i): explicacion corta al tocar */
 .app details.info { display: inline; }
