@@ -136,27 +136,57 @@ async function armadaColonia() {
 }
 
 // ---------- 3. Open-Meteo: solo cuando sale una corrida nueva ----------
-const MODELOS = [
-  { modelo: "ecmwf", api: "ecmwf_ifs025", meta: "ecmwf_ifs025" },
+// v30: ECMWF de 9 km (punto a ~3 km de Norden, en el agua) en vez del de 0,25 (a ~15 km), e ICON con el punto en el
+// agua (cell_selection=sea, a ~4,5 km) en vez del punto en tierra uruguaya (a ~21 km). GFS igual (ya cae a ~3 km).
+// Los nombres "ecmwf" e "icon" no cambian: el cambio entra solo con la proxima corrida de cada uno.
+type Modelo = { modelo: string; api: string; meta: string; cell?: string };
+const MODELOS: Modelo[] = [
+  { modelo: "ecmwf", api: "ecmwf_ifs", meta: "ecmwf_ifs", cell: "sea" },
   { modelo: "gfs", api: "gfs_global", meta: "ncep_gfs025" },
-  { modelo: "icon", api: "icon_global", meta: "dwd_icon" },
+  { modelo: "icon", api: "icon_global", meta: "dwd_icon", cell: "sea" },
 ];
+// v30, hasta el 16/12: la tormenta va por el lado seguro. Se guarda tambien el codigo de tiempo de los puntos de ANTES
+// (ECMWF 0,25 e ICON en tierra) en tormenta_puntos_viejos; la app muestra el icono si lo da cualquiera de las dos reglas.
+const TORMENTA_VIEJA: Modelo[] = [
+  { modelo: "ecmwf", api: "ecmwf_ifs025", meta: "ecmwf_ifs025" },
+  { modelo: "icon", api: "icon_global", meta: "dwd_icon", cell: "land" },
+];
+let SIMULAR = false; // ?simular=1: solo Open-Meteo, NO escribe nada (para probar en la copia)
+const corridaDe = async (m: Modelo) => {
+  const rm = await fetch(`https://api.open-meteo.com/data/${m.meta}/static/meta.json`);
+  const meta = rm.ok ? await rm.json() : null;
+  if (!Number.isFinite(meta?.last_run_initialisation_time)) throw new Error(`no pude leer la hora de corrida (HTTP ${rm.status})`);
+  return new Date(meta.last_run_initialisation_time * 1000);
+};
+async function tormentaVieja(lat: number, lon: number) {
+  const out: Record<string, string> = {};
+  for (const m of TORMENTA_VIEJA) try {
+    const corrida = await corridaDe(m);
+    const [ya] = await sql`select 1 from public.tormenta_puntos_viejos where modelo = ${m.modelo} and corrida = ${corrida.toISOString()} limit 1`;
+    if (ya && !SIMULAR) { out[m.modelo] = "sin novedad"; continue; }
+    const j = await (await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=weather_code,cape&models=${m.api}` +
+      `${m.cell ? `&cell_selection=${m.cell}` : ""}&timezone=GMT&forecast_days=6`)).json();
+    if (j.error || !j.hourly) throw new Error(j.reason ?? "respuesta sin datos");
+    const filas = j.hourly.time.map((t: string, i: number) => ({ modelo: m.modelo, corrida: corrida.toISOString(), hora: new Date(t + "Z").toISOString(),
+      codigo_tiempo: j.hourly.weather_code[i], cape: j.hourly.cape[i] })).filter((f: any) => f.codigo_tiempo !== null);
+    if (!SIMULAR) await sql`insert into public.tormenta_puntos_viejos ${sql(filas)} on conflict do nothing`;
+    out[m.modelo] = `${SIMULAR ? "simulado" : "nueva corrida"} ${corrida.toISOString()}: ${filas.length} horas · punto ${j.latitude}, ${j.longitude} · tormentas ${filas.filter((f: any) => f.codigo_tiempo >= 95).length}`;
+  } catch (e) { out[m.modelo] = `error: ${e instanceof Error ? e.message : e}`; }
+  return out;
+}
 async function openMeteo() {
   const [cfg] = await sql`select valor from public.configuracion where clave = 'punto_pronostico'`;
   const { lat, lon } = cfg.valor;
   const resultado: Record<string, string> = {};
   const errores: string[] = [];
   for (const m of MODELOS) try {
-    const rm = await fetch(`https://api.open-meteo.com/data/${m.meta}/static/meta.json`);
-    const meta = rm.ok ? await rm.json() : null;
-    if (!Number.isFinite(meta?.last_run_initialisation_time)) throw new Error(`no pude leer la hora de corrida (HTTP ${rm.status})`);
-    const corrida = new Date(meta.last_run_initialisation_time * 1000);
+    const corrida = await corridaDe(m);
     const [ya] = await sql`select 1 from public.pronosticos where modelo = ${m.modelo} and corrida = ${corrida.toISOString()}
       and lat = ${lat} and lon = ${lon} limit 1`;
-    if (ya) { resultado[m.modelo] = "sin novedad (" + corrida.toISOString() + ")"; continue; }
+    if (ya && !SIMULAR) { resultado[m.modelo] = "sin novedad (" + corrida.toISOString() + ")"; continue; }
     const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
       `&hourly=wind_speed_10m,wind_gusts_10m,wind_direction_10m,precipitation,weather_code,cape` +
-      `&models=${m.api}&wind_speed_unit=kn&timezone=GMT&forecast_days=6`;
+      `&models=${m.api}${m.cell ? `&cell_selection=${m.cell}` : ""}&wind_speed_unit=kn&timezone=GMT&forecast_days=6`;
     const j = await (await fetch(url)).json();
     if (j.error || !j.hourly) throw new Error(j.reason ?? "respuesta sin datos");
     const h = j.hourly;
@@ -165,14 +195,17 @@ async function openMeteo() {
       viento_kn: h.wind_speed_10m[i], rafaga_kn: h.wind_gusts_10m[i], dir_grados: h.wind_direction_10m[i],
       lluvia_mm: h.precipitation[i], codigo_tiempo: h.weather_code[i], cape: h.cape[i], lat, lon,
     })).filter((f: any) => f.viento_kn !== null);
-    await sql`insert into public.pronosticos ${sql(filas)} on conflict do nothing`;
-    resultado[m.modelo] = `nueva corrida ${corrida.toISOString()}: ${filas.length} horas`;
+    if (!SIMULAR) await sql`insert into public.pronosticos ${sql(filas)} on conflict do nothing`;
+    resultado[m.modelo] = `${SIMULAR ? `simulado${ya ? " (esa corrida ya estaba guardada: se espera la proxima)" : ""}` : "nueva corrida"} ${corrida.toISOString()}: ${filas.length} horas · punto ${j.latitude}, ${j.longitude}`;
   } catch (e) {
     errores.push(`${m.modelo}: ${e instanceof Error ? e.message : e}`);
   }
   // Si fallaron los tres, cuenta como error de la fuente; si fallo alguno, queda anotado en el detalle.
   if (errores.length === MODELOS.length) throw new Error(errores.join(" | "));
   if (errores.length) resultado.errores = errores.join(" | ");
+  // Tormenta con los puntos de antes (si falla, solo queda anotado: no afecta al pronostico).
+  const tv = await tormentaVieja(lat, lon);
+  resultado.tormenta_puntos_viejos = Object.entries(tv).map(([k, v]) => `${k}: ${v}`).join(" | ");
   return resultado;
 }
 
@@ -261,6 +294,9 @@ Deno.serve(async (req) => {
   const [s] = await sql`select decrypted_secret from vault.decrypted_secrets where name = 'token_robot'`;
   if (!s || req.headers.get("x-token-robot") !== s.decrypted_secret) return new Response("no autorizado", { status: 401 });
 
+  // ?simular=1 (v30, solo para probar en la copia): pide solo el pronostico a Open-Meteo y NO escribe nada.
+  SIMULAR = new URL(req.url).searchParams.get("simular") === "1";
+  if (SIMULAR) return new Response(JSON.stringify({ simular: true, open_meteo: await openMeteo() }, null, 1), { headers: { "Content-Type": "application/json" } });
   // ?probar_falla=visibilidad: la visibilidad se pide a una direccion que no existe (prueba del aviso de error).
   const baseVis = new URL(req.url).searchParams.get("probar_falla") === "visibilidad" ? OPEN_METEO_FALLA : OPEN_METEO;
   const fuentes: Record<string, () => Promise<unknown>> = {
