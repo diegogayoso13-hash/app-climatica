@@ -2,6 +2,8 @@
 // pronosticos y alertas en la base. Cada fuente es independiente: si una falla,
 // las demas siguen y el error queda anotado en estado_fuentes.
 import postgres from "npm:postgres@3.4.5";
+import { pasoModelo } from "./corridas.ts";
+import { TABLAS_REALES } from "./revision.ts";
 
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false, max: 1 });
 const UA = "Mozilla/5.0 (app-climatica)";
@@ -179,24 +181,10 @@ async function openMeteo() {
   const { lat, lon } = cfg.valor;
   const resultado: Record<string, string> = {};
   const errores: string[] = [];
+  // Revision de corridas (ver revision.ts): guarda la corrida nueva y la vuelve a bajar 1 h despues; si cambio, la
+  // reemplaza entera. Las que quedan mal pasan a corridas_no_usar (solo se saltean en las comparaciones).
   for (const m of MODELOS) try {
-    const corrida = await corridaDe(m);
-    const [ya] = await sql`select 1 from public.pronosticos where modelo = ${m.modelo} and corrida = ${corrida.toISOString()}
-      and lat = ${lat} and lon = ${lon} limit 1`;
-    if (ya && !SIMULAR) { resultado[m.modelo] = "sin novedad (" + corrida.toISOString() + ")"; continue; }
-    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
-      `&hourly=wind_speed_10m,wind_gusts_10m,wind_direction_10m,precipitation,weather_code,cape` +
-      `&models=${m.api}${m.cell ? `&cell_selection=${m.cell}` : ""}&wind_speed_unit=kn&timezone=GMT&forecast_days=6`;
-    const j = await (await fetch(url)).json();
-    if (j.error || !j.hourly) throw new Error(j.reason ?? "respuesta sin datos");
-    const h = j.hourly;
-    const filas = h.time.map((t: string, i: number) => ({
-      modelo: m.modelo, corrida: corrida.toISOString(), hora: new Date(t + "Z").toISOString(),
-      viento_kn: h.wind_speed_10m[i], rafaga_kn: h.wind_gusts_10m[i], dir_grados: h.wind_direction_10m[i],
-      lluvia_mm: h.precipitation[i], codigo_tiempo: h.weather_code[i], cape: h.cape[i], lat, lon,
-    })).filter((f: any) => f.viento_kn !== null);
-    if (!SIMULAR) await sql`insert into public.pronosticos ${sql(filas)} on conflict do nothing`;
-    resultado[m.modelo] = `${SIMULAR ? `simulado${ya ? " (esa corrida ya estaba guardada: se espera la proxima)" : ""}` : "nueva corrida"} ${corrida.toISOString()}: ${filas.length} horas · punto ${j.latitude}, ${j.longitude}`;
+    resultado[m.modelo] = await pasoModelo(sql, TABLAS_REALES, m, lat, lon);
   } catch (e) {
     errores.push(`${m.modelo}: ${e instanceof Error ? e.message : e}`);
   }
@@ -294,9 +282,8 @@ Deno.serve(async (req) => {
   const [s] = await sql`select decrypted_secret from vault.decrypted_secrets where name = 'token_robot'`;
   if (!s || req.headers.get("x-token-robot") !== s.decrypted_secret) return new Response("no autorizado", { status: 401 });
 
-  // ?simular=1 (v30, solo para probar en la copia): pide solo el pronostico a Open-Meteo y NO escribe nada.
-  SIMULAR = new URL(req.url).searchParams.get("simular") === "1";
-  if (SIMULAR) return new Response(JSON.stringify({ simular: true, open_meteo: await openMeteo() }, null, 1), { headers: { "Content-Type": "application/json" } });
+  // ?simular=1 ya no existe: para probar, usar la copia "recolectar_prueba" (escribe en tablas *_prueba).
+  if (new URL(req.url).searchParams.get("simular") === "1") return new Response("simular ya no existe: usar recolectar_prueba", { status: 410 });
   // ?probar_falla=visibilidad: la visibilidad se pide a una direccion que no existe (prueba del aviso de error).
   const baseVis = new URL(req.url).searchParams.get("probar_falla") === "visibilidad" ? OPEN_METEO_FALLA : OPEN_METEO;
   const fuentes: Record<string, () => Promise<unknown>> = {
