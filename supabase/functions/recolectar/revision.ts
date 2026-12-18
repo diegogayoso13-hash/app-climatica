@@ -38,7 +38,7 @@ const enVentana = (f: { hora: string }, corrida: string) => {
 // El proveedor entrega desde las 00 UTC del dia en que se pide. Si una corrida de las 18 UTC se baja pasada la
 // medianoche UTC, ya no vienen sus primeras horas: eso es normal (no es "incompleta"). Se mira desde ahi.
 const DIA = 24 * H;
-const inicioDe = (filas: { hora: string }[], corrida: string) =>
+export const inicioDe = (filas: { hora: string }[], corrida: string) =>
   Math.max(t(corrida), Math.floor(Math.min(...filas.map((f) => t(f.hora))) / DIA) * DIA);
 
 // Completa: estan todas las horas con viento desde la hora de la corrida (o desde las 00 UTC del dia en que se bajo,

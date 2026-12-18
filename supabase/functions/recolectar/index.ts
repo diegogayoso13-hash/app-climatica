@@ -4,6 +4,7 @@
 import postgres from "npm:postgres@3.4.5";
 import { pasoModelo } from "./corridas.ts";
 import { TABLAS_REALES } from "./revision.ts";
+import { pasoVis, TABLAS_VIS_REALES } from "./visibilidad.ts";
 
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false, max: 1 });
 const UA = "Mozilla/5.0 (app-climatica)";
@@ -214,22 +215,10 @@ async function visibilidad(base: string) {
   };
   const resultado: Record<string, string> = {};
   const errores: string[] = [];
+  // Revision de la visibilidad (ver visibilidad.ts): la corrida nueva se vuelve a bajar 1 h despues y, si cambio,
+  // se reemplaza entera. Sin marca de "copia" y sin "no se usa".
   for (const m of MODELOS_VIS) try {
-    const rm = await traer(`${base}/data/${m.meta}/static/meta.json`);
-    const meta = rm.ok ? await rm.json() : null;
-    if (!Number.isFinite(meta?.last_run_initialisation_time)) throw new Error(`no pude leer la hora de corrida (HTTP ${rm.status})`);
-    const corrida = new Date(meta.last_run_initialisation_time * 1000);
-    const [ya] = await sql`select 1 from public.visibilidad where modelo = ${m.modelo} and corrida = ${corrida.toISOString()}
-      and lat = ${lat} and lon = ${lon} limit 1`;
-    if (ya) { resultado[m.modelo] = "sin novedad (" + corrida.toISOString() + ")"; continue; }
-    const j = await (await traer(`${base}/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=visibility&models=${m.api}&timezone=GMT&forecast_days=5`)).json();
-    if (j.error || !j.hourly?.visibility) throw new Error(j.reason ?? "respuesta sin datos");
-    const filas = j.hourly.time.map((t: string, i: number) => ({
-      modelo: m.modelo, corrida: corrida.toISOString(), hora: new Date(t + "Z").toISOString(), visibilidad_m: j.hourly.visibility[i], lat, lon,
-    })).filter((f: any) => f.visibilidad_m !== null);
-    if (!filas.length) throw new Error("el modelo no trajo visibilidad");
-    await sql`insert into public.visibilidad ${sql(filas)} on conflict do nothing`;
-    resultado[m.modelo] = `nueva corrida ${corrida.toISOString()}: ${filas.length} horas`;
+    resultado[m.modelo] = await pasoVis(sql, TABLAS_VIS_REALES, m, lat, lon, traer, base);
   } catch (e) {
     errores.push(`${m.modelo}: ${e instanceof Error ? e.message : e}`);
   }
